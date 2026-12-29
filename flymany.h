@@ -1,26 +1,31 @@
 /*
  * flymany.h - template: define FLY_NAME, real and SQRT before including this
  *
- * Like fly(), for LANES missiles at once, which the compiler turns into SIMD code.
- * They start at (x0, y0) with speed v, and are given up after maxFrames. d and
- * t receive the closest distances and their times.
+ * Like fly(), for LANES missiles at once, which the compiler turns into SIMD
+ * code, and for ng targets at once. The missiles start at (x0, y0) with speed v
+ * and are given up after maxFrames. For missile l and the target goal[g],
+ * d[g * LANES + l] receives the closest distance, negative if the target was
+ * passed on the other side, and t[...] its time.
  */
-static void FLY_NAME(const World* w, const double* x0, const double* y0, int tgt, const double* angle,
+static void FLY_NAME(const World* w, const double* x0, const double* y0, const int* goal, int ng, const double* angle,
                      double v, int steps, double maxFrames, double* d, double* t)
 {
-   const real dt = (real)1 / steps, gx = w->pos[tgt].x, gy = w->pos[tgt].y;
+   const real dt = (real)1 / steps;
    const real xMin = w->x0, xMax = w->x1, yMin = w->y0, yMax = w->y1;
    const real nearby = (PLAYER_SIZE + 2) * (PLAYER_SIZE + 2), away = (PLAYER_SIZE + 4) * (PLAYER_SIZE + 4);
    const real hit = PLAYER_SIZE * PLAYER_SIZE;
    real x[LANES], y[LANES], vx[LANES], vy[LANES], ax[LANES], ay[LANES];
-   real best[LANES], bestT[LANES];      /* best is a squared distance */
+   real best[MAX_PLAYERS][LANES], bestT[MAX_PLAYERS][LANES]; /* best is a squared distance */
+   real side[MAX_PLAYERS][LANES];
    real on[LANES], left[LANES];         /* flags: still flying; has left us */
    real px[MAX_PLAYERS], py[MAX_PLAYERS];
    int np = 0, last = maxFrames * steps;
 
    for(int p = 0; p < MAX_PLAYERS; ++p)
    {
-      if(!w->known[p] || p == tgt || p == w->self) continue;
+      int skip = !w->known[p] || p == w->self;
+      for(int g = 0; g < ng; ++g) skip |= p == goal[g];
+      if(skip) continue;
       px[np] = w->pos[p].x;
       py[np++] = w->pos[p].y;
    }
@@ -31,10 +36,15 @@ static void FLY_NAME(const World* w, const double* x0, const double* y0, int tgt
       y[l] = y0[l];
       vx[l] = v * cos(angle[l] / 180.0 * M_PI);
       vy[l] = v * -sin(angle[l] / 180.0 * M_PI);
-      best[l] = 1e18;
-      ax[l] = ay[l] = bestT[l] = left[l] = 0;
+      ax[l] = ay[l] = left[l] = 0;
       on[l] = 1;
    }
+   for(int g = 0; g < ng; ++g)
+      EACH
+      {
+         best[g][l] = 1e18;
+         bestT[g][l] = side[g][l] = 0;
+      }
    for(int i = 0; i <= last; ++i)
    {
       const real now = i * dt, h = i ? dt : 0;   /* step 0 just gets the acceleration */
@@ -63,21 +73,29 @@ static void FLY_NAME(const World* w, const double* x0, const double* y0, int tgt
          vx[l] += (ax[l] + nax[l]) * (real)0.5 * h;
          vy[l] += (ay[l] + nay[l]) * (real)0.5 * h;
       }
-      /* distance from the target to the segment just flown */
-      real e[LANES];
-      EACH
+      /* distance from the targets to the segment just flown */
+      real e[LANES], c[LANES], off[LANES];
+      EACH off[l] = (1 - on[l]) * (real)1e18;
+      for(int g = 0; g < ng; ++g)
       {
-         real dx = nx[l] - x[l], dy = ny[l] - y[l], l2 = dx * dx + dy * dy + (real)1e-12;
-         real s = ((gx - x[l]) * dx + (gy - y[l]) * dy) / l2;
-         s = s < 0 ? 0 : s;
-         s = s > 1 ? 1 : s;
-         real ex = x[l] + s * dx - gx, ey = y[l] + s * dy - gy;
-         e[l] = ex * ex + ey * ey + (1 - on[l]) * (real)1e18;
+         const real gx = w->pos[goal[g]].x, gy = w->pos[goal[g]].y;
+         real *bg = best[g], *tg = bestT[g], *sg = side[g];
+         EACH
+         {
+            real dx = nx[l] - x[l], dy = ny[l] - y[l], l2 = dx * dx + dy * dy + (real)1e-12;
+            real s = ((gx - x[l]) * dx + (gy - y[l]) * dy) / l2;
+            s = s < 0 ? 0 : s;
+            s = s > 1 ? 1 : s;
+            real ex = x[l] + s * dx - gx, ey = y[l] + s * dy - gy;
+            e[l] = ex * ex + ey * ey + off[l];
+            c[l] = dx * ey - dy * ex;
+         }
+         EACH tg[l] = e[l] < bg[l] ? now : tg[l];
+         EACH sg[l] = e[l] < bg[l] ? c[l] : sg[l];
+         EACH bg[l] = e[l] < bg[l] ? e[l] : bg[l];
+         EACH ok[l] = bg[l] < hit ? 4 * hit : (real)1e17;
+         EACH on[l] = e[l] > ok[l] ? 0 : on[l];
       }
-      EACH bestT[l] = e[l] < best[l] ? now : bestT[l];
-      EACH best[l] = e[l] < best[l] ? e[l] : best[l];
-      EACH ok[l] = best[l] < hit ? 4 * hit : (real)1e18;
-      EACH on[l] = e[l] > ok[l] ? 0 : on[l];
       EACH on[l] = nx[l] < xMin ? 0 : on[l];
       EACH on[l] = nx[l] > xMax ? 0 : on[l];
       EACH on[l] = ny[l] < yMin ? 0 : on[l];
@@ -107,11 +125,12 @@ static void FLY_NAME(const World* w, const double* x0, const double* y0, int tgt
       EACH any += on[l];
       if(!(any > 0)) break;
    }
-   EACH
-   {
-      d[l] = sqrt(best[l]);
-      t[l] = bestT[l];
-   }
+   for(int g = 0; g < ng; ++g)
+      EACH
+      {
+         d[g * LANES + l] = side[g][l] < 0 ? -sqrt(best[g][l]) : sqrt(best[g][l]);
+         t[g * LANES + l] = bestT[g][l];
+      }
 }
 
 #undef FLY_NAME
