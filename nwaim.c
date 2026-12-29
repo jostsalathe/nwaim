@@ -56,8 +56,9 @@ enum
 /* ---- aiming parameters ---- */
 #define BOUNDS_MARGIN  450.0   /* server voids shots 500 outside the battlefield */
 #define MAX_FRAMES     900     /* longest flight considered (server limit: ~2000) */
-#define COARSE_STEPS   5       /* integration steps per frame while scanning */
+#define COARSE_STEPS   3       /* integration steps per frame while scanning */
 #define COARSE_DIST    80.0    /* a scanned path this close is worth refining */
+#define REFINE_DIST    8.0     /* closer than that when zoomed in, or no hit */
 #define GOOD_MISS      0.3     /* required distance from the target's centre */
 #define START_ERROR    0.002   /* our position is only known as a float (~6e-5) */
 
@@ -116,7 +117,8 @@ static Fired pending;          /* sent, not yet confirmed by the server */
 static Fired inflight[64];
 static unsigned inflightNext;
 static double energy = -1;     /* < 0: unknown */
-static double nextEnergyPoll;
+static double energyTime;       /* when the server told us */
+static double energyAsked;      /* time of an unanswered request, or 0 */
 static double lastSend, budget = 512, budgetTime;
 static int nFired, nHit, nMiss, nLate, nLost, nRanging, nRangingHit;
 
@@ -239,6 +241,20 @@ static double fly(const World* w, Vec from, int tgt, double angle, double v, int
    return best;
 }
 
+/* Many missiles at once: in single precision for scanning, else in double. */
+#define LANES 8
+#define EACH  for(int l = 0; l < LANES; ++l)
+
+#define FLY_NAME flyCoarse
+#define real     float
+#define SQRT     sqrtf
+#include "flymany.h"
+
+#define FLY_NAME flyFine
+#define real     double
+#define SQRT     sqrt
+#include "flymany.h"
+
 /* Does the shot hit, even if our own position is slightly off? */
 static int verify(const World* w, int tgt, Shot* s, double tolerance)
 {
@@ -253,28 +269,35 @@ static int verify(const World* w, int tgt, Shot* s, double tolerance)
    return 1;
 }
 
-/* Zoom in on the best angle around a scanned candidate. */
+/*
+ * Zoom in on the best angle around a scanned candidate. Most candidates turn
+ * out to pass the target at a distance; coarse flights are enough to see that.
+ */
 static int refine(const World* w, int tgt, Shot* s, double width)
 {
-   enum { N = 8 };
-   Vec me = w->pos[w->self];
-   double best = 1e9;
-   for(int round = 0; round < 10; ++round)
+   enum { COARSE_ROUNDS = 2 };
+   double best = 1e9, x[LANES], y[LANES], a[LANES], d[LANES], t[LANES];
+   double limit = fmin(MAX_FRAMES, s->time * 1.1 + 20);
+   EACH { x[l] = w->pos[w->self].x; y[l] = w->pos[w->self].y; }
+   for(int round = 0; round < 12; ++round)
    {
-      double c = s->angle;
-      for(int i = -N; i <= N; ++i)
+      int coarse = round < COARSE_ROUNDS;
+      if(round == COARSE_ROUNDS)
       {
-         double a = c + width * i / N;
-         double d = fly(w, me, tgt, a, s->v, SEGMENT_STEPS, NULL);
-         if(d < best)
-         {
-            best = d;
-            s->angle = a;
-         }
+         if(best > REFINE_DIST) return 0;
+         best = 1e9;           /* coarse distances are not comparable */
+         width *= 4;           /* and their minimum is a bit off */
       }
-      if(best < GOOD_MISS / 10) return 1;
-      if(round >= 3 && best > 20) return 0;
-      width *= 1.5 / N;
+      EACH a[l] = s->angle + width * (2 * l + 1 - LANES) / LANES;
+      (coarse ? flyCoarse : flyFine)(w, x, y, tgt, a, s->v, coarse ? COARSE_STEPS : SEGMENT_STEPS, limit, d, t);
+      EACH if(d[l] < best)
+      {
+         best = d[l];
+         s->angle = a[l];
+      }
+      if(!coarse && best < GOOD_MISS / 10) return 1;
+      if(round > COARSE_ROUNDS && best > REFINE_DIST) return 0;
+      width *= 3.0 / LANES;
    }
    return best < GOOD_MISS;
 }
@@ -293,64 +316,80 @@ static int mapGood;            /* the best map explains what we have seen */
  * Find the shot that hits soonest: cheap (energy takes time to recharge) and
  * with a short flight. Returns 2 = found, 1 = found, but only as accurate as
  * our incomplete map, 0 = nothing, -1 = situation changed.
+ *
+ * A shot's score is at least v / ENERGY_RATE, and grows with the flight. So we
+ * look for good scores first, and once there is a solution, only for better
+ * ones, which leaves few and short flights to compute.
  */
 static int solve(int tgt, Shot* out)
 {
-   int guess = 0;
-   double start = now();
-   static const struct { double v0, v1, dv; int angles; double tolerance; } pass[] =
+   static const struct { double v0, v1, dv, horizon; int angles; double tolerance; } pass[] =
    {
-      { 4, 20, 1.0,  720, 1.0},
-      {21, 50, 1.0,  720, 1.0},
-      { 6, 50, 2.0, 3600, 2.5},
+      {4, 50, 1.0,  4,  720, 1.0},
+      {4, 50, 1.0,  8,  720, 1.0},
+      {4, 50, 1.0, 99,  720, 1.0},
+      {6, 50, 2.0, 99, 3600, 2.5},
    };
-   static Shot cand[4096];
-   static double d[3600], t[3600];
+   static double d[3600 + LANES], t[3600 + LANES];
+   Shot cand[1800];
+   int found = 0;
+   double start = now(), done = 0;
    World w = world;
    unsigned aim0 = aimGen, pos0 = target[tgt].posGen;
+   double x[LANES], y[LANES], a[LANES];
+   EACH { x[l] = w.pos[w.self].x; y[l] = w.pos[w.self].y; }
 
-   for(size_t k = 0; k < sizeof pass / sizeof *pass; ++k)
+   for(size_t k = 0; k < sizeof pass / sizeof *pass && found < 2; ++k)
    {
-      int n = pass[k].angles, nc = 0;
-      double step = 360.0 / n;
-      for(double v = pass[k].v0; v <= pass[k].v1; v += pass[k].dv)
+      /* only a good map can turn a guess into something better */
+      if(found && (!mapGood || pass[k].angles != pass[0].angles)) break;
+      int n = pass[k].angles;
+      double step = 360.0 / n, limit = pass[k].horizon;   /* only better scores matter */
+      if(n != pass[0].angles) done = 0;
+      for(double v = pass[k].v0; v <= pass[k].v1 && v / ENERGY_RATE < limit; v += pass[k].dv)
       {
-         for(int i = 0; i < n; ++i)
+         if(found == 1 && now() - start > 0.3) return 1;
+         double frames = fmin(MAX_FRAMES, (limit - v / ENERGY_RATE) * FPS);
+         int nc = 0;
+         for(int i = 0; i < n; i += LANES)
          {
-            d[i] = fly(&w, w.pos[w.self], tgt, i * step, v, COARSE_STEPS, &t[i]);
-            if(i % 256 == 0)
+            if(i % (8 * LANES) == 0)
             {
                pump();
                if(aimGen != aim0 || target[tgt].posGen != pos0) return -1;
             }
+            EACH a[l] = (i + l) * step;
+            flyCoarse(&w, x, y, tgt, a, v, COARSE_STEPS, frames, d + i, t + i);
          }
-         for(int i = 0; i < n && nc < 4096; ++i)
+         for(int i = 0; i < n; ++i)
          {
-            if(d[i] < COARSE_DIST && d[i] <= d[(i + 1) % n] && d[i] <= d[(i + n - 1) % n])
-               cand[nc++] = (Shot){i * step, v, t[i], v / ENERGY_RATE + t[i] / FPS};
+            double score = v / ENERGY_RATE + t[i] / FPS;
+            /* skip what an earlier pass has tried (not what it cut short) */
+            if(d[i] < COARSE_DIST && score > done - 0.1
+               && d[i] <= d[(i + 1) % n] && d[i] <= d[(i + n - 1) % n] && nc < 1800)
+               cand[nc++] = (Shot){i * step, v, t[i], score};
          }
-      }
-      qsort(cand, nc, sizeof *cand, byScore);
-      for(int i = 0; i < nc; ++i)
-      {
-         pump();
-         if(aimGen != aim0 || target[tgt].posGen != pos0) return -1;
-         if(refine(&w, tgt, &cand[i], step) && verify(&w, tgt, &cand[i], pass[k].tolerance))
+         qsort(cand, nc, sizeof *cand, byScore);
+         for(int i = 0; i < nc && cand[i].score < limit; ++i)
          {
-            if(!guess) *out = cand[i];
-            guess = 1;
-            if(isSure(tgt, &cand[i]))
+            Shot* s = &cand[i];
+            pump();
+            if(aimGen != aim0 || target[tgt].posGen != pos0) return -1;
+            if(refine(&w, tgt, s, step) && verify(&w, tgt, s, pass[k].tolerance))
             {
-               *out = cand[i];
-               return 2;
+               s->score = v / ENERGY_RATE + s->time / FPS;
+               int sure = isSure(tgt, s);
+               if(sure ? found < 2 || s->score < out->score : !found) *out = *s;
+               found = sure ? 2 : found ? found : 1;
+               /* a guess does not end the search if there may be better */
+               if(sure || !mapGood) limit = fmin(limit, s->score);
             }
-            if(!mapGood) return 1;
+            if(found == 1 && now() - start > 0.3) return 1;
          }
-         if(guess && now() - start > 2) return 1;
       }
-      if(guess) return 1;
+      done = pass[k].horizon;
    }
-   return 0;
+   return found;
 }
 
 /* ==================================================== map estimation ==== */
@@ -569,6 +608,14 @@ static void sendStr(const char* s)
    }
 }
 
+static void askEnergy(void)
+{
+   double t = now();
+   if((energyAsked && t - energyAsked < 1) || !canSend(2)) return;
+   sendStr("u\n");
+   energyAsked = t;
+}
+
 static uint32_t u32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static double   f32(const uint8_t* p) { float v;    memcpy(&v, p, 4); return v; }
 static double   f64(const uint8_t* p) { double v;   memcpy(&v, p, 8); return v; }
@@ -607,7 +654,6 @@ static void aimChanged(void)
    ++aimGen;
    pending.used = 0;
    energy = -1;
-   nextEnergyPoll = 0;
    for(int i = 0; i < MAX_PLAYERS; ++i) target[i].solved = 0;
 }
 
@@ -692,7 +738,6 @@ static void onShotBegin(int pid, double angle, double v)
    inflight[inflightNext++ % 64] = pending;
    pending.used = 0;
    energy = -1;
-   nextEnergyPoll = 0;
    ++nFired;
 }
 
@@ -817,6 +862,8 @@ static size_t message(const uint8_t* p, size_t len)
       case MSG_OWN_ENERGY:
          if(len < 16) return 0;
          energy = f64(p + 8);
+         energyTime = now();
+         energyAsked = 0;
          return 16;
       default:
          die("protocol error: unknown message %u", id);
@@ -935,8 +982,9 @@ static void act(void)
    if(!synced || !world.known[world.self]) return;
    if(now() - lastSend > 60 && canSend(2)) sendStr("u\n"); /* idle clients get kicked */
    findLostShots();
-   if(now() - worldTime < 0.05) return;   /* let bursts (new round) settle */
    if(pending.used) return;               /* the server holds one shot at a time */
+   if(energy < 0) askEnergy();            /* the answer arrives while we aim */
+   if(now() - worldTime < 0.02) return;   /* let bursts (new round) settle */
 
    int best = -1, ranging = -1;
    for(int i = 0; i < 64; ++i) ranging += inflight[i].used && !inflight[i].sure;
@@ -982,13 +1030,9 @@ static void act(void)
    Shot* s = &target[best].sol;
    if(energy < s->v)
    {
-      /* Not enough energy, or unknown: ask, sooner if it is nearly there. */
-      if(now() >= nextEnergyPoll && canSend(2))
-      {
-         double wait = energy < 0 ? 0.5 : (s->v - energy) / ENERGY_RATE;
-         sendStr("u\n");
-         nextEnergyPoll = now() + fmin(1.0, fmax(0.25, wait));
-      }
+      /* Not enough energy, or unknown: ask when it should be there. */
+      double wait = energy < 0 ? 0 : fmax(0.1, fmin(1, (s->v - energy) / ENERGY_RATE + 0.02));
+      if(now() >= energyTime + wait) askEnergy();
       return;
    }
 
@@ -1047,7 +1091,7 @@ int main(int argc, char** argv)
    for(;;)
    {
       struct pollfd pfd = {sock, POLLIN, 0};
-      poll(&pfd, 1, 20);
+      poll(&pfd, 1, 10);
       pump();
       tendWorkers();
       act();

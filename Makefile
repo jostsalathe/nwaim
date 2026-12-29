@@ -8,7 +8,7 @@ else
 VIEW_FLAGS := -DNO_X11
 endif
 
-nwaim: nwaim.c mapfit.c mapfit.h view.c view.h
+nwaim: nwaim.c flymany.h mapfit.c mapfit.h view.c view.h
 	$(CC) $(CFLAGS) $(VIEW_FLAGS) -o $@ nwaim.c mapfit.c view.c $(VIEW_LIBS) -lm
 
 clean:
