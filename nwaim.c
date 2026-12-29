@@ -2,7 +2,10 @@
  * nwaim - auto-aiming client for NewtonWars
  *         https://github.com/Draradech/NewtonWars
  *
- * Usage: nwaim <hostname> <port> <player name>
+ * Usage: nwaim [-w] <hostname> <port> <player name>
+ *
+ * With -w, a window shows the battlefield live (see view.c). Closing it does
+ * not stop the client.
  *
  * Every time an opponent appears at a new position, the client searches for a
  * trajectory that hits it, using the same physics as the server, and fires
@@ -34,6 +37,7 @@
 #include <unistd.h>
 
 #include "mapfit.h"
+#include "view.h"
 
 /* ---- server constants (network.h, config.c, simulation.c) ---- */
 enum
@@ -106,6 +110,7 @@ static int sock = -1;
 static uint8_t* inbuf;
 static size_t inlen, incap;
 static int synced;
+static int viewing;            /* there is a live view */
 
 static Fired pending;          /* sent, not yet confirmed by the server */
 static Fired inflight[64];
@@ -428,6 +433,7 @@ static void mapForget(void)
 {
    stopWorkers();
    mapReset();
+   viewClear();
    nPool = nRival = mapGood = framesFitted = 0;
    world.n = 0;
    rangingPause = 0;
@@ -674,6 +680,7 @@ static void onPlanets(const uint8_t* p, int n)
 
 static void onShotBegin(int pid, double angle, double v)
 {
+   if(world.known[pid]) viewShotBegin(pid, angle, v, world.pos[pid].x, world.pos[pid].y);
    if(pid != world.self) return;
    for(int i = 0; i < 64; ++i) ++inflight[i].begun;
    /* debris of our own wreck is reported as our shots too, hence the compare */
@@ -802,6 +809,7 @@ static size_t message(const uint8_t* p, size_t len)
             mapAddPath(xy, n);
             free(xy);
          }
+         viewShotFin(pid, f64(p + 8), f64(p + 16), p + 28, n);
          onShotFin(pid, f64(p + 8), f64(p + 16), f32(p + size - 8), f32(p + size - 4));
          return size;
       case MSG_GAMEMODE:
@@ -816,8 +824,42 @@ static size_t message(const uint8_t* p, size_t len)
    return 0;
 }
 
+static void updateView(void)
+{
+   ViewState s;
+   memset(&s, 0, sizeof s);
+   s.gen = worldGen;
+   s.n = world.n;
+   memcpy(s.x, world.x, sizeof s.x);
+   memcpy(s.y, world.y, sizeof s.y);
+   memcpy(s.r, world.r, sizeof s.r);
+   memcpy(s.m, world.m, sizeof s.m);
+   s.mapGiven = havePlanets;
+   s.mapGood = mapGood;
+   s.misfit = nPool ? poolMisfit[0] : -1;
+   s.joined = synced;
+   s.self = world.self;
+   for(int i = 0; i < MAX_PLAYERS; ++i)
+   {
+      const Target* t = &target[i];
+      s.known[i] = world.known[i];
+      s.px[i] = world.pos[i].x;
+      s.py[i] = world.pos[i].y;
+      s.state[i] = t->shot ? VIEW_FIRED : t->failed ? VIEW_NOWAY
+                 : t->solved && t->sure ? VIEW_AIMED : VIEW_AIMING;
+   }
+   s.energy = energy;
+   s.hit = nHit;
+   s.late = nLate;
+   s.miss = nMiss;
+   s.lost = nLost;
+   s.ranging = nRanging;
+   s.rangingHit = nRangingHit;
+   viewUpdate(&s);
+}
+
 /* Read and handle everything the server has sent; never blocks. */
-static void pump(void)
+static void receive(void)
 {
    for(;;)
    {
@@ -854,6 +896,13 @@ static void pump(void)
       memmove(inbuf, inbuf + used, inlen - used);
       inlen -= used;
    }
+}
+
+/* Keep up with the outside world; to be called often, also while aiming. */
+static void pump(void)
+{
+   receive();
+   if(viewing) updateView();
 }
 
 /* ============================================================ gunner ==== */
@@ -956,9 +1005,17 @@ static void act(void)
 
 int main(int argc, char** argv)
 {
+   const char* self = argv[0];
+   if(argc > 1 && !strcmp(argv[1], "-w"))
+   {
+      viewing = 1;
+      ++argv;
+      --argc;
+   }
    if(argc != 4)
    {
-      fprintf(stderr, "Usage: %s <hostname> <port> <player name>\n", argv[0]);
+      fprintf(stderr, "Usage: %s [-w] <hostname> <port> <player name>\n"
+                      "  -w  show the battlefield in a window\n", self);
       return 2;
    }
    const char* name = argv[3];
@@ -967,6 +1024,13 @@ int main(int argc, char** argv)
       if(*c < 32 || *c > 126) die("the player name must be printable ASCII");
    if(strlen(name) > MAX_NAME)
       fprintf(stderr, "nwaim: the server cuts names to %d characters\n", MAX_NAME);
+
+   if(viewing)
+   {
+      char title[256];
+      snprintf(title, sizeof title, "nwaim: %.*s on %s", MAX_NAME, name, argv[1]);
+      viewOpen(title);
+   }
 
    srand(time(NULL) ^ getpid());
    nWorkers = sysconf(_SC_NPROCESSORS_ONLN) - 1;
