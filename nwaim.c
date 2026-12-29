@@ -17,6 +17,9 @@
  * good enough for an accurate shot, it fires ranging shots: best guesses, whose
  * paths improve the map. If the server does send the planets ("sendplanets 1"),
  * they are used and no ranging is necessary.
+ *
+ * Which target to shoot at first, and how, depends on what the client has
+ * learned about the opponents by watching them (see learn.c).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -36,6 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "learn.h"
 #include "mapfit.h"
 #include "view.h"
 
@@ -51,6 +55,7 @@ enum
 #define SEGMENT_STEPS  25      /* integration steps per frame */
 #define FPS            60.0
 #define ENERGY_RATE    2.0     /* per second; server default */
+#define ENERGY_LIMIT   200.0
 #define PLAYER_SIZE    4.0
 
 /* ---- aiming parameters ---- */
@@ -61,10 +66,11 @@ enum
 #define BRACKET_DIST   250.0   /* scanned paths this close may have a hit in between */
 #define COARSE_DIST    25.0    /* a lone scanned path this close is worth refining */
 #define REFINE_DIST    12.0    /* closer than that when zoomed in, or no hit */
-#define WORTHWHILE     0.93    /* keep searching only for shots that much better */
+#define WORTHWHILE     0.9     /* keep searching only for shots that much better */
 #define DIRECT_ANGLE   60.0    /* quick hits start in the target's direction */
-#define ENERGY_PRICE   0.1    /* seconds of delay that a unit of energy is worth */
+#define ENERGY_PRICE   0.1     /* seconds of delay that a unit of energy is worth */
 #define GOOD_MISS      0.3     /* required distance from the target's centre */
+#define ROUNDED_MISS   1.8     /* the same after rounding the angle */
 #define START_ERROR    0.002   /* our position is only known as a float (~6e-5) */
 
 typedef struct { double x, y; } Vec;
@@ -86,6 +92,7 @@ typedef struct
    int shot;                   /* this position has had its shot */
    int solved, failed;
    int sure;                   /* the solution is accurate, not just a guess */
+   int digits;                 /* decimals of the angle that matter */
    unsigned solvedGen;         /* world generation the solution was checked in */
    unsigned posGen;            /* changes whenever this player moves */
    Shot sol;
@@ -93,13 +100,15 @@ typedef struct
 
 typedef struct
 {
-   int used, pid;
+   int used, pid;              /* used: 0 = free, 1 = flying, 2 = given up for lost */
    unsigned posGen;            /* the target's posGen when we fired */
    double angle, v;
    Vec at;                     /* the target's position */
    double flight, due;         /* flight time in s; when it is overdue */
    int sure;                   /* not a ranging shot */
    int begun;                  /* our missiles launched since, debris included */
+   int deaths;                 /* how often we died since */
+   double launched;
 } Fired;
 
 static World world;
@@ -125,6 +134,12 @@ static unsigned inflightNext;
 static double energy = -1;     /* < 0: unknown */
 static double energyTime;       /* when the server told us */
 static double energyAsked;      /* time of an unanswered request, or 0 */
+static int energyVague = 1;     /* we got an unknown amount from a victim */
+static double startEnergy = -1; /* what we get at every new position; < 0: unknown */
+static int sinceStart;          /* nothing but time has changed our energy since then */
+static double serverV = -1;     /* the velocity set at the server; < 0: unknown */
+static double fps = 50;         /* the server's speed; cautious until measured */
+static int slots = 16;          /* missiles per player at the server */
 static double lastSend, budget = 512, budgetTime;
 static int nFired, nHit, nMiss, nLate, nLost, nRanging, nRangingHit;
 
@@ -263,7 +278,7 @@ static double fly(const World* w, Vec from, int tgt, double angle, double v, int
 #include "flymany.h"
 
 /* Does the shot hit, even if our own position is slightly off? */
-static int verify(const World* w, int tgt, Shot* s, double tolerance)
+static int verify(const World* w, int tgt, Shot* s, double centre, double tolerance)
 {
    static const Vec off[LANES] = {{0, 0}, {START_ERROR, 0}, {-START_ERROR, 0}, {0, START_ERROR}, {0, -START_ERROR}};
    double x[LANES], y[LANES], a[LANES], d[LANES], t[LANES];
@@ -275,7 +290,7 @@ static int verify(const World* w, int tgt, Shot* s, double tolerance)
    }
    flyFine(w, x, y, &tgt, 1, a, s->v, SEGMENT_STEPS, fmin(MAX_FRAMES, s->time * 1.1 + 5), d, t);
    s->time = t[0];
-   int ok = fabs(d[0]) <= GOOD_MISS;
+   int ok = fabs(d[0]) <= centre;
    EACH ok &= fabs(d[l]) <= tolerance;
    return ok;
 }
@@ -311,6 +326,26 @@ static int refine(const World* w, int tgt, Shot* s, double width)
    return 0;
 }
 
+static int isSure(int tgt, const Shot* s);
+
+/* Drop all decimals of the angle that are not needed to hit; returns how many are. */
+static int shorten(int tgt, Shot* s, int sure)
+{
+   for(int digits = 0; digits < 6; ++digits)
+   {
+      char text[32];
+      Shot t = *s;
+      snprintf(text, sizeof text, "%.*f", digits, s->angle);
+      t.angle = atof(text);
+      if(sure ? verify(&world, tgt, &t, ROUNDED_MISS, ROUNDED_MISS) && isSure(tgt, &t) : digits == 1)
+      {
+         *s = t;
+         return digits;
+      }
+   }
+   return 6;
+}
+
 static int byScore(const void* a, const void* b)
 {
    double d = *(const double*)a - *(const double*)b;
@@ -318,14 +353,13 @@ static int byScore(const void* a, const void* b)
 }
 
 static void pump(void);
-static int isSure(int tgt, const Shot* s);
 static int mapGood;            /* the best map explains what we have seen */
 
 /* A place in the scanned angles where a target may be hit. */
 typedef struct { Shot s; int tgt; double width; } Cand;
 
 /* Find candidates among n scanned paths, with signed distances d at times t. */
-static int findCands(const double* d, const double* t, int n, int tgt, double v, double cost, Cand* cand, int max)
+static int findCands(const double* d, const double* t, int n, int tgt, double v, double wait, Cand* cand, int max)
 {
    int nc = 0;
    double step = 360.0 / n;
@@ -347,7 +381,7 @@ static int findCands(const double* d, const double* t, int n, int tgt, double v,
          width = step;
       }
       else continue;
-      cand[nc++] = (Cand){{cost + time / FPS, angle, v, time}, tgt, width};
+      cand[nc++] = (Cand){{learnScore(tgt, wait, v * ENERGY_PRICE, time / FPS), angle, v, time}, tgt, width};
    }
    return nc;
 }
@@ -355,6 +389,7 @@ static int findCands(const double* d, const double* t, int n, int tgt, double v,
 /*
  * Of all shots at the ng targets in goal[], find the one that hits soonest,
  * given our energy. (Using up energy has a price, too: the next shot needs some.)
+ * What we have learned about the targets counts as well, see learnScore().
  * Returns 2 = found, 1 = found, but only as accurate as our incomplete map,
  * 0 = nothing, -1 = situation changed.
  *
@@ -368,22 +403,25 @@ static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
    static double d[MAX_PLAYERS][FINE_ANGLES], t[MAX_PLAYERS][FINE_ANGLES];
    static Cand cand[MAX_CANDS];
    double x[LANES], y[LANES], a[LANES], dd[MAX_PLAYERS * LANES], tt[MAX_PLAYERS * LANES];
-   double cost[V_MAX + 1], est[V_MAX + 1], dir[MAX_PLAYERS], dist = 1e9, start = now(), done = 0;
+   double wait[V_MAX + 1], est[V_MAX + 1], dir[MAX_PLAYERS], dist[MAX_PLAYERS], start = now(), done = 0;
    int order[V_MAX + 1], nv = 0, found = 0;
    World w = world;
    unsigned aim0 = aimGen, gen0 = posGens;
 
    EACH { x[l] = w.pos[w.self].x; y[l] = w.pos[w.self].y; }
+   learnPlan(goal, ng, w.self, have, start);
    for(int g = 0; g < ng; ++g)
    {
       double dx = w.pos[goal[g]].x - x[0], dy = w.pos[goal[g]].y - y[0];
-      dist = fmin(dist, hypot(dx, dy));
+      dist[g] = hypot(dx, dy);
       dir[g] = atan2(-dy, dx) * 180 / M_PI;
    }
    for(int v = V_MIN; v <= V_MAX; ++v)
    {
-      cost[v] = fmax(0, v - have) / ENERGY_RATE + v * ENERGY_PRICE;
-      est[v] = cost[v] + dist / v / FPS;
+      wait[v] = fmax(0, v - have) / ENERGY_RATE;
+      est[v] = 1e9;
+      for(int g = 0; g < ng; ++g)
+         est[v] = fmin(est[v], learnScore(goal[g], wait[v], v * ENERGY_PRICE, dist[g] / v / FPS));
       int k = nv++;
       for(; k > 0 && est[order[k - 1]] > est[v]; --k) order[k] = order[k - 1];
       order[k] = v;
@@ -399,10 +437,20 @@ static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
       if(fine) done = 0;
       for(int o = 0; o < nv; ++o)
       {
-         int v = order[o], nc = 0;
-         double frames = fmin(MAX_FRAMES, (limit - cost[v]) * FPS);
-         /* gravity makes missiles faster, but not by that much on average */
-         if(frames < dist / (1.5 * v + 5) || (fine && v % 2)) continue;
+         int v = order[o], nc = 0, near[MAX_PLAYERS], nn = 0;
+         double frames = 0;
+         if(fine && v % 2) continue;
+         for(int g = 0; g < ng; ++g)
+         {
+            double f = fmin(MAX_FRAMES, learnFlight(goal[g], wait[v], v * ENERGY_PRICE, limit) * FPS);
+            /* gravity makes missiles faster, but not by that much on average */
+            if(f < dist[g] / (1.5 * v + 5)) continue;
+            near[nn++] = g;
+            frames = fmax(frames, f);
+         }
+         if(!nn) continue;
+         int pids[MAX_PLAYERS];
+         for(int k = 0; k < nn; ++k) pids[k] = goal[near[k]];
          if(found == 1 && now() - start > 0.3) return 1;
          for(int i = 0; i < n; i += LANES)
          {
@@ -413,22 +461,22 @@ static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
             }
             EACH a[l] = (i + l) * 360.0 / n;
             int skip = pass == 0;
-            for(int g = 0; g < ng && skip; ++g)
-               skip = fabs(remainder(a[LANES / 2] - dir[g], 360)) > DIRECT_ANGLE;
+            for(int k = 0; k < nn && skip; ++k)
+               skip = fabs(remainder(a[LANES / 2] - dir[near[k]], 360)) > DIRECT_ANGLE;
             if(skip)
             {
-               for(int g = 0; g < ng; ++g) EACH { d[g][i + l] = 1e9; t[g][i + l] = 0; }
+               for(int k = 0; k < nn; ++k) EACH { d[k][i + l] = 1e9; t[k][i + l] = 0; }
                continue;
             }
-            flyCoarse(&w, x, y, goal, ng, a, v, COARSE_STEPS, frames, dd, tt);
-            for(int g = 0; g < ng; ++g)
+            flyCoarse(&w, x, y, pids, nn, a, v, COARSE_STEPS, frames, dd, tt);
+            for(int k = 0; k < nn; ++k)
             {
-               memcpy(d[g] + i, dd + g * LANES, sizeof(double) * LANES);
-               memcpy(t[g] + i, tt + g * LANES, sizeof(double) * LANES);
+               memcpy(d[k] + i, dd + k * LANES, sizeof(double) * LANES);
+               memcpy(t[k] + i, tt + k * LANES, sizeof(double) * LANES);
             }
          }
-         for(int g = 0; g < ng; ++g)
-            nc += findCands(d[g], t[g], n, goal[g], v, cost[v], cand + nc, MAX_CANDS - nc);
+         for(int k = 0; k < nn; ++k)
+            nc += findCands(d[k], t[k], n, pids[k], v, wait[v], cand + nc, MAX_CANDS - nc);
          qsort(cand, nc, sizeof *cand, byScore);
          for(int i = 0; i < nc && cand[i].s.score < limit; ++i)
          {
@@ -437,9 +485,9 @@ static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
             if(s->score < done - 0.1) continue;      /* tried in an earlier pass */
             pump();
             if(aimGen != aim0 || posGens != gen0) return -1;
-            if(refine(&w, g, s, cand[i].width) && verify(&w, g, s, fine ? 2.5 : 1.0))
+            if(refine(&w, g, s, cand[i].width) && verify(&w, g, s, GOOD_MISS, fine ? 2.5 : 1.0))
             {
-               s->score = cost[v] + s->time / FPS;
+               s->score = learnScore(g, wait[v], v * ENERGY_PRICE, s->time / FPS);
                int sure = isSure(g, s);
                if(sure ? found < 2 || s->score < out->score : !found)
                {
@@ -649,12 +697,13 @@ static void connectTo(const char* host, const char* port)
 
 /*
  * The server drops remote clients that send too much: 512 bytes of credit,
- * refilled with 20/s. Track that (pessimistically) and hold back when low.
+ * refilled by 1 every 3 frames. Track that and hold back when low. In busy
+ * games this is what limits our rate of fire, so every byte counts.
  */
 static int canSend(size_t len)
 {
    double t = now();
-   budget = fmin(512, budget + (t - budgetTime) * 15);
+   budget = fmin(512, budget + (t - budgetTime) * fps / 3 * 0.96);
    budgetTime = t;
    return budget - len > 64;
 }
@@ -685,7 +734,13 @@ static void askEnergy(void)
 /* What we should have by now. The server's answers may be a bit old. */
 static double energyNow(void)
 {
-   return energy + (now() - energyTime) * ENERGY_RATE;
+   return fmin(ENERGY_LIMIT, energy + (now() - energyTime) * ENERGY_RATE);
+}
+
+static void setEnergy(double e)
+{
+   energy = e;
+   energyTime = now();
 }
 
 static uint32_t u32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -725,11 +780,14 @@ static void aimChanged(void)
 {
    ++aimGen;
    pending.used = 0;
-   energy = -1;
    for(int i = 0; i < MAX_PLAYERS; ++i) target[i].solved = 0;
 }
 
 static double roundTime = -1e9;
+static struct { int pid; Vec at; double time; } lastFin = {-1, {0, 0}, 0}; /* the last shot that ended */
+
+/* no shots end while the server shows the scores between two rounds */
+static int playing(void) { return now() - lastFin.time < 3.0; }
 
 /* the rest of the players follow within the same frame */
 static int freshRound(void) { return now() - roundTime < 1.0; }
@@ -739,6 +797,8 @@ static void newRound(void)
    roundTime = now();
    say("new round, new map");
    mapForget();
+   learnRound();
+   serverV = -1;               /* reset by the server */
    for(int i = 0; i < MAX_PLAYERS; ++i) target[i].shot = 0;
    memset(inflight, 0, sizeof inflight);
 }
@@ -759,11 +819,29 @@ static void onPlayerPos(int pid, double x, double y)
       lastPid = pid;
       mapAddFree(x, y);
    }
+   if(world.known[pid])
+   {
+      /* The shot that kills a player is the last one to end before it moves.
+       * Else it is a new round; no shots end in the break before that. */
+      Vec p = world.pos[pid];
+      if(lastFin.pid >= 0 && hypot(lastFin.at.x - p.x, lastFin.at.y - p.y) < PLAYER_SIZE + 1)
+      {
+         learnDeath(pid, lastFin.pid, world.self, now());
+         if(pid == world.self) for(int i = 0; i < 64; ++i) ++inflight[i].deaths;
+      }
+      else learnMoved(pid, world.self, lastFin.time);
+   }
+   lastFin.pid = -1;
+   learnSpawn(pid, now());
    world.known[pid] = 1;
    world.pos[pid] = (Vec){x, y};
    if(pid == world.self)
    {
       say("we are at (%.0f, %.0f)", x, y);
+      setEnergy(startEnergy);
+      energyVague = startEnergy < 0;
+      energyAsked = 0;
+      sinceStart = 1;
       aimChanged();
    }
    else
@@ -789,6 +867,9 @@ static void onPlanets(const uint8_t* p, int n)
       world.m[i] = f64(p + 24);
    }
    say("new map with %d planets", n);
+   learnRound();
+   serverV = -1;
+   roundTime = now();
    /* A new round moves everybody, and some of the new positions arrive before
     * the planets do: everyone is due a shot again. */
    for(int i = 0; i < MAX_PLAYERS; ++i) target[i].shot = 0;
@@ -799,32 +880,56 @@ static void onPlanets(const uint8_t* p, int n)
 
 static void onShotBegin(int pid, double angle, double v)
 {
+   learnShot(pid, v, now());
    if(world.known[pid]) viewShotBegin(pid, angle, v, world.pos[pid].x, world.pos[pid].y);
    if(pid != world.self) return;
+   /* (our debris is announced before our new position, where we start afresh) */
+   if(energy >= 0) setEnergy(energyNow() - v);
+   sinceStart = 0;
    for(int i = 0; i < 64; ++i) ++inflight[i].begun;
    /* debris of our own wreck is reported as our shots too, hence the compare */
-   if(!pending.used || angle != pending.angle || v != pending.v) return;
+   if(!pending.used || angle != pending.angle) return;
+   if(v != pending.v)
+   {
+      serverV = -1;            /* should not happen; try again */
+      pending.used = 0;
+      energyVague = 1;
+      return;
+   }
    if(target[pending.pid].posGen == pending.posGen) target[pending.pid].shot = 1;
    if(!pending.sure) ++nRanging, ++rangingShots;
    /* accurate shots arrive on time */
    pending.due = now() + (pending.sure ? pending.flight * 1.1 + 0.4 : pending.flight * 1.25 + 1.0);
-   pending.begun = 0;
+   pending.begun = pending.deaths = 0;
+   pending.launched = now();
    inflight[inflightNext++ % 64] = pending;
    pending.used = 0;
-   energy = -1;
    for(int i = 0; i < MAX_PLAYERS; ++i) target[i].solved = 0;
    ++nFired;
 }
 
-static void onShotFin(int pid, double angle, double v, double x, double y)
+static void onShotFin(int pid, double angle, double v, int n, double x, double y)
 {
+   lastFin.pid = pid;
+   lastFin.at = (Vec){x, y};
+   lastFin.time = now();
    if(pid != world.self) return;
    for(int i = 0; i < 64; ++i)
    {
       Fired* f = &inflight[i];
       if(!f->used || f->angle != angle || f->v != v) continue;
+      if(f->used == 2)
+      {
+         /* it was not lost at all, so there are more slots than we thought */
+         f->used = 0;
+         --nLost;
+         if(f->begun >= slots) slots = f->begun + 1;
+         return;
+      }
       int hit = hypot(x - f->at.x, y - f->at.y) < PLAYER_SIZE + 1;
       f->used = 0;
+      learnFate(f->deaths, 0);
+      if(n > 60) fps += 0.2 * (fmin(60, (n - 1) / (now() - f->launched)) - fps); /* one point per frame */
       /* The server reports a shot's end before the new position of its victim,
        * so if the target has moved already, somebody else got it first. */
       int late = !hit && target[f->pid].posGen != f->posGen;
@@ -842,6 +947,7 @@ static void onShotFin(int pid, double angle, double v, double x, double y)
       }
       say("   [accurate shots: %d hit, %d too late, %d missed; ranging shots: %d, %d hit]",
           nHit, nLate, nMiss, nRanging, nRangingHit);
+      if(hit) energyVague = 1, sinceStart = 0;
       if(!hit && !late && !havePlanets)
       {
          /* The map was not good enough. Its correction takes a moment, then
@@ -858,16 +964,19 @@ static void onShotFin(int pid, double angle, double v, double x, double y)
  * The server keeps a limited number of missiles per player and silently reuses
  * their slots. When we die, our debris takes up slots, so dying repeatedly
  * deletes our shots in mid-flight. Such a shot never arrives and is never
- * reported as finished; its target is due a new one.
+ * reported as finished; its target is due a new one. We know the number of
+ * slots, unless there are more than usual (then such shots do arrive), and
+ * count the missiles launched. In any case we notice when a shot is overdue.
  */
 static void findLostShots(void)
 {
    for(int i = 0; i < 64; ++i)
    {
       Fired* f = &inflight[i];
-      if(!f->used || !f->begun || now() < f->due) continue;
-      f->used = 0;
+      if(f->used != 1 || !f->begun || (f->begun < slots && now() < f->due)) continue;
+      f->used = 2;
       ++nLost;
+      if(f->sure && playing()) learnFate(f->deaths, 1);
       if(target[f->pid].posGen != f->posGen) continue;
       target[f->pid].shot = 0;
       say("shot at player %d was deleted by the server, replacing it  [%d lost]", f->pid, nLost);
@@ -903,6 +1012,7 @@ static size_t message(const uint8_t* p, size_t len)
       case MSG_PLAYERLEAVE:
          say("player %u left", pid);
          world.known[pid] = 0;
+         learnLeave(pid);
          ++target[pid].posGen;
          ++posGens;
          target[pid].shot = target[pid].solved = 0;
@@ -931,15 +1041,16 @@ static size_t message(const uint8_t* p, size_t len)
             free(xy);
          }
          viewShotFin(pid, f64(p + 8), f64(p + 16), p + 28, n);
-         onShotFin(pid, f64(p + 8), f64(p + 16), f32(p + size - 8), f32(p + size - 4));
+         onShotFin(pid, f64(p + 8), f64(p + 16), n, f32(p + size - 8), f32(p + size - 4));
          return size;
       case MSG_GAMEMODE:
          return len < 12 ? 0 : 12;
       case MSG_OWN_ENERGY:
          if(len < 16) return 0;
-         energy = f64(p + 8);
-         energyTime = now();
+         setEnergy(f64(p + 8));
+         if(energyAsked && sinceStart && startEnergy < 0) startEnergy = energy;
          energyAsked = 0;
+         energyVague = 0;
          return 16;
       default:
          die("protocol error: unknown message %u", id);
@@ -1030,6 +1141,25 @@ static void pump(void)
 
 /* ============================================================ gunner ==== */
 
+/* Tell the user from time to time what we have learned. */
+static void report(void)
+{
+   static double last;
+   if(!last) last = now();
+   if(now() - last < 30 || !playing()) return;
+   last = now();
+   for(int i = 0; i < MAX_PLAYERS; ++i)
+   {
+      double life, worth, known;
+      if(!world.known[i]) continue;
+      learnSummary(i, last, &life, &worth, &known);
+      if(i == world.self) say("learned: we live for %.1f s (%.0f%% observed)", life, 100 * known);
+      else say("learned: others need %.1f s to kill player %d (%.0f%% observed), who is worth %.1f",
+               life, i, 100 * known, worth);
+   }
+   say("learned: the server runs at %.0f fps", fps);
+}
+
 /*
  * A shot that is meant to tell us more about the map. The very first one goes
  * straight at the target; later ones go wherever we expect a long flight, as
@@ -1058,15 +1188,16 @@ static void act(void)
    if(!synced || !world.known[world.self]) return;
    if(now() - lastSend > 60 && canSend(2)) sendStr("u\n"); /* idle clients get kicked */
    findLostShots();
+   report();
    if(pending.used) return;               /* the server holds one shot at a time */
-   if(energy < 0) askEnergy();            /* the answer arrives while we aim */
-   if(now() - worldTime < 0.02) return;   /* let bursts (new round) settle */
+   if(energyVague) askEnergy();           /* the answer arrives while we aim */
+   if(freshRound() && now() - worldTime < 0.02) return; /* let bursts settle */
 
    /* what to aim at depends on our energy (but do not wait forever) */
    if(energy < 0 && now() - energyAsked < 0.2) return;
 
    int ranging = -1, goal[MAX_PLAYERS], ng = 0, best = -1;
-   for(int i = 0; i < 64; ++i) ranging += inflight[i].used && !inflight[i].sure;
+   for(int i = 0; i < 64; ++i) ranging += inflight[i].used == 1 && !inflight[i].sure;
    ranging = ranging > 0;      /* at most two ranging shots at a time */
    for(int i = 0; i < MAX_PLAYERS; ++i)
    {
@@ -1099,6 +1230,7 @@ static void act(void)
          }
          return;
       }
+      target[best].digits = shorten(best, &s, r == 2);
       target[best].sol = s;
       target[best].solved = 1;
       target[best].solvedGen = gen;
@@ -1113,18 +1245,20 @@ static void act(void)
    if(energy < 0 || energyNow() < s->v)
    {
       /* Not enough energy, or unknown: wait, but keep checking. */
-      if(energy < 0 || now() - energyTime > 1) askEnergy();
+      if(energy < 0 || now() - energyTime > 3) askEnergy();
       return;
    }
 
    char cmd[64];
-   snprintf(cmd, sizeof cmd, "v %.0f\n%.6f\n", s->v, s->angle);
+   int len = s->v == serverV ? 0 : snprintf(cmd, sizeof cmd, "v %.0f\n", s->v);
+   snprintf(cmd + len, sizeof cmd - len, "%.*f\n", target[best].digits, s->angle);
    if(!canSend(strlen(cmd))) return;
    /* remember the angle exactly as the server will parse it */
-   pending = (Fired){1, best, target[best].posGen, atof(strchr(cmd, '\n') + 1), s->v,
+   pending = (Fired){1, best, target[best].posGen, atof(cmd + len), s->v,
                      world.pos[best], s->time / FPS, 0,
-                     target[best].sure, 0};
+                     target[best].sure, 0, 0, 0};
    sendStr(cmd);
+   serverV = s->v;
    say(target[best].sure ? "firing at player %d" : "firing a ranging shot at player %d", best);
 }
 
@@ -1172,7 +1306,7 @@ int main(int argc, char** argv)
    for(;;)
    {
       struct pollfd pfd = {sock, POLLIN, 0};
-      poll(&pfd, 1, 10);
+      poll(&pfd, 1, 2);
       pump();
       tendWorkers();
       act();
