@@ -81,7 +81,7 @@ enum
                                   not worth the time and traffic */
 #define SELF_FRAMES    60      /* longest flight of a shot at ourselves */
 #ifndef REFILL_BELOW
-#define REFILL_BELOW   10.0    /* energy; shoot ourselves to start afresh */
+#define REFILL_BELOW   15.0    /* energy; shoot ourselves to start afresh */
 #endif
 #define REFILL_BUDGET  200     /* bytes of traffic allowance needed for that */
 #define DEBRIS         10      /* missiles a death takes up; server default */
@@ -917,8 +917,21 @@ static int playing(void) { return now() - lastFin.time < 3.0; }
 /* the rest of the players follow within the same frame */
 static int freshRound(void) { return now() - roundTime < 1.0; }
 
+static int score[2][MAX_PLAYERS]; /* kills and deaths in this round, as we saw them */
+static void sayScore(void)
+{
+   for(int i = 0; i < MAX_PLAYERS; ++i)
+      if(score[0][i] || score[1][i])
+         say("score: player %d%s %d:%d", i, i == world.self ? " (us)" : "", score[0][i], score[1][i]);
+}
+
+static volatile sig_atomic_t stopping;
+static void onStop(int sig) { (void)sig; stopping = 1; }
+
 static void newRound(void)
 {
+   sayScore();
+   memset(score, 0, sizeof score);
    roundTime = now();
    say("new round, new map");
    mapForget();
@@ -953,10 +966,13 @@ static void onPlayerPos(int pid, double x, double y)
       if(lastFin.pid >= 0 && hypot(lastFin.at.x - p.x, lastFin.at.y - p.y) < PLAYER_SIZE + 1)
       {
          learnDeath(pid, lastFin.pid, world.self, now());
+         ++score[1][pid];
+         if(lastFin.pid != pid) ++score[0][lastFin.pid];
          if(pid == world.self) for(int i = 0; i < 64; ++i) ++inflight[i].deaths;
       }
       else learnMoved(pid, world.self, lastFin.time);
    }
+   int byWhom = lastFin.pid;
    lastFin.pid = -1;
    learnSpawn(pid, now());
    world.known[pid] = 1;
@@ -964,6 +980,7 @@ static void onPlayerPos(int pid, double x, double y)
    if(pid == world.self)
    {
       say("we are at (%.0f, %.0f)", x, y);
+      if(selfSent) say(byWhom == world.self ? "that was us" : "somebody was faster than we");
       selfSent = 0;
       setEnergy(startEnergy);
       energyVague = startEnergy < 0;
@@ -1351,7 +1368,7 @@ static void refill(void)
    if(energyNow() >= REFILL_BELOW || startEnergy < REFILL_BELOW + 5) return;
    int foes = 0;
    for(int i = 0; i < MAX_PLAYERS; ++i) foes += world.known[i] && i != world.self;
-   if(!foes) return;
+   if(!foes || foes > SELF_MAX_FOES) return;
    for(int i = 0; i < 64; ++i)
       if(inflight[i].used == 1 && now() < inflight[i].launched + inflight[i].flight + 0.1
          && inflight[i].begun + 1 + DEBRIS >= slots) return;
@@ -1519,8 +1536,10 @@ int main(int argc, char** argv)
    snprintf(hello, sizeof hello, "n %.*s\nb 9\n", MAX_NAME, name);
    sendStr(hello);
 
+   signal(SIGTERM, onStop);
    for(;;)
    {
+      if(stopping) { sayScore(); return 0; }
       struct pollfd pfd = {sock, POLLIN, 0};
       poll(&pfd, 1, 2);
       pump();
