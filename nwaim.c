@@ -18,6 +18,10 @@
  * paths improve the map. If the server does send the planets ("sendplanets 1"),
  * they are used and no ranging is necessary.
  *
+ * If a missile is about to hit us, we shoot ourselves first: it costs the same
+ * death, but the attacker gets neither the kill nor our energy. We also do so
+ * when we are low on energy, as we start again with much more.
+ *
  * Which target to shoot at first, and how, depends on what the client has
  * learned about the opponents by watching them (see learn.c).
  */
@@ -72,6 +76,15 @@ enum
 #define GOOD_MISS      0.3     /* required distance from the target's centre */
 #define ROUNDED_MISS   1.8     /* the same after rounding the angle */
 #define START_ERROR    0.002   /* our position is only known as a float (~6e-5) */
+#define SELF_MARGIN    0.15    /* s; shoot ourselves this much before we would be hit */
+#define SELF_MAX_FOES  3       /* with more opponents, denying one of them a kill is
+                                  not worth the time and traffic */
+#define SELF_FRAMES    60      /* longest flight of a shot at ourselves */
+#ifndef REFILL_BELOW
+#define REFILL_BELOW   10.0    /* energy; shoot ourselves to start afresh */
+#endif
+#define REFILL_BUDGET  200     /* bytes of traffic allowance needed for that */
+#define DEBRIS         10      /* missiles a death takes up; server default */
 
 typedef struct { double x, y; } Vec;
 
@@ -111,7 +124,22 @@ typedef struct
    double launched;
 } Fired;
 
+/* a missile of an opponent in flight */
+typedef struct
+{
+   int used, pid;
+   double angle, v, launched;
+   Vec from;
+   int begun;                  /* missiles its owner launched since */
+   unsigned gen;               /* the world the prediction is based on */
+   double hit;                 /* when it will hit us; 0 = it won't */
+} Threat;
+
 static World world;
+static Threat threat[256];
+static unsigned threatNext;
+static struct { unsigned gen; int ok; double v, time; char vText[16], angleText[16]; } selfShot;
+static double selfSent;        /* when we shot at ourselves; 0 = not from here */
 static Target target[MAX_PLAYERS];
 static int havePlanets;        /* the server told us */
 static int lastMsg = -1;
@@ -344,6 +372,98 @@ static int shorten(int tgt, Shot* s, int sure)
       }
    }
    return 6;
+}
+
+/*
+ * Follow a missile exactly like the server does. Returns the frame in which it
+ * hits the victim, or -1 if it does not (or hits somebody else first).
+ */
+static double hitFrame(const World* w, int owner, Vec from, double angle, double v, int victim, int maxFrames)
+{
+   double dt = 1.0 / SEGMENT_STEPS;
+   double x = from.x, y = from.y, ax, ay, nax, nay;
+   double vx = v * cos(angle / 180.0 * M_PI);
+   double vy = v * -sin(angle / 180.0 * M_PI);
+   int left = 0;
+
+   gravity(w, x, y, &ax, &ay);
+   for(int i = 1; i <= maxFrames * SEGMENT_STEPS; ++i)
+   {
+      double nx = x + vx * dt + ax * 0.5 * dt * dt;
+      double ny = y + vy * dt + ay * 0.5 * dt * dt;
+      if(gravity(w, nx, ny, &nax, &nay)) break;
+      vx += (ax + nax) * 0.5 * dt;
+      vy += (ay + nay) * 0.5 * dt;
+      ax = nax;
+      ay = nay;
+      x = nx;
+      y = ny;
+      if(x < w->x0 || x > w->x1 || y < w->y0 || y > w->y1) break;
+
+      /* it can only hit its owner after having left him */
+      for(int p = 0; p < MAX_PLAYERS; ++p)
+      {
+         if(!w->known[p]) continue;
+         double dx = w->pos[p].x - x, dy = w->pos[p].y - y, l2 = dx * dx + dy * dy;
+         if(l2 <= PLAYER_SIZE * PLAYER_SIZE && (left || p != owner)) return p == victim ? i * dt : -1;
+         if(p == owner && l2 > (PLAYER_SIZE + 1) * (PLAYER_SIZE + 1)) left = 1;
+      }
+      if(!left)
+      {
+         double dx = from.x - x, dy = from.y - y;
+         left = dx * dx + dy * dy > (PLAYER_SIZE + 1) * (PLAYER_SIZE + 1);
+      }
+   }
+   return -1;
+}
+
+/* Find a shot that soon falls back onto us: straight up against gravity. As the
+ * command costs traffic allowance, the fewest digits that work are preferred. */
+static void aimAtSelf(void)
+{
+   static const double height[] = {7, 10, 15, 22, 35}, off[] = {0, -2, 2, -6, 6};
+   Vec at = world.pos[world.self];
+   double ax, ay;
+   selfShot.gen = worldGen;
+   selfShot.ok = 0;
+   if(gravity(&world, at.x, at.y, &ax, &ay)) return;
+   double a = hypot(ax, ay), up = atan2(ay, -ax) * 180 / M_PI;
+   for(int digits = 0; digits < 4; ++digits)
+      for(int h = 0; h < 5; ++h)
+         for(int o = 0; o < 5; ++o)
+         {
+            snprintf(selfShot.vText, sizeof selfShot.vText, "%.*f", digits, sqrt(2 * a * height[h]));
+            snprintf(selfShot.angleText, sizeof selfShot.angleText, "%.*f", digits / 2, up + off[o]);
+            /* exactly the numbers the server will parse */
+            double v = atof(selfShot.vText), angle = atof(selfShot.angleText);
+            if(v <= 0 || v > 20) continue;
+            double frames = hitFrame(&world, world.self, at, angle, v, world.self, SELF_FRAMES);
+            if(frames < 0) continue;
+            selfShot.ok = 1;
+            selfShot.v = v;
+            selfShot.time = frames / fps;
+            return;
+         }
+}
+
+/* When will the next missile hit us? 0 = none will, as far as we know. */
+static double nextHit(void)
+{
+   double t = now(), first = 0;
+   for(int i = 0; i < 256; ++i)
+   {
+      Threat* m = &threat[i];
+      if(!m->used) continue;
+      if(t - m->launched > MAX_FRAMES / fps || m->begun >= slots) { m->used = 0; continue; }
+      if(m->gen != worldGen)
+      {
+         double frames = hitFrame(&world, m->pid, m->from, m->angle, m->v, world.self, MAX_FRAMES);
+         m->gen = worldGen;
+         m->hit = frames < 0 ? 0 : m->launched + frames / fps;
+      }
+      if(m->hit > t && (!first || m->hit < first)) first = m->hit;
+   }
+   return first;
 }
 
 static int byScore(const void* a, const void* b)
@@ -803,6 +923,7 @@ static void newRound(void)
    say("new round, new map");
    mapForget();
    learnRound();
+   memset(threat, 0, sizeof threat);
    serverV = -1;               /* reset by the server */
    for(int i = 0; i < MAX_PLAYERS; ++i) target[i].shot = 0;
    memset(inflight, 0, sizeof inflight);
@@ -843,6 +964,7 @@ static void onPlayerPos(int pid, double x, double y)
    if(pid == world.self)
    {
       say("we are at (%.0f, %.0f)", x, y);
+      selfSent = 0;
       setEnergy(startEnergy);
       energyVague = startEnergy < 0;
       energyAsked = 0;
@@ -873,6 +995,7 @@ static void onPlanets(const uint8_t* p, int n)
    }
    say("new map with %d planets", n);
    learnRound();
+   memset(threat, 0, sizeof threat);
    serverV = -1;
    roundTime = now();
    /* A new round moves everybody, and some of the new positions arrive before
@@ -887,7 +1010,14 @@ static void onShotBegin(int pid, double angle, double v)
 {
    learnShot(pid, v, now());
    if(world.known[pid]) viewShotBegin(pid, angle, v, world.pos[pid].x, world.pos[pid].y);
-   if(pid != world.self) return;
+   if(pid != world.self)
+   {
+      for(int i = 0; i < 256; ++i)
+         if(threat[i].used && threat[i].pid == pid) ++threat[i].begun;
+      if(world.known[pid])
+         threat[threatNext++ % 256] = (Threat){1, pid, angle, v, now(), world.pos[pid], 0, worldGen - 1, 0};
+      return;
+   }
    /* (our debris is announced before our new position, where we start afresh) */
    if(energy >= 0) setEnergy(energyNow() - v);
    sinceStart = 0;
@@ -918,7 +1048,16 @@ static void onShotFin(int pid, double angle, double v, int n, double x, double y
    lastFin.pid = pid;
    lastFin.at = (Vec){x, y};
    lastFin.time = now();
-   if(pid != world.self) return;
+   if(pid != world.self)
+   {
+      for(int i = 0; i < 256; ++i)
+         if(threat[i].used && threat[i].pid == pid && threat[i].angle == angle && threat[i].v == v)
+         {
+            threat[i].used = 0;
+            break;
+         }
+      return;
+   }
    for(int i = 0; i < 64; ++i)
    {
       Fired* f = &inflight[i];
@@ -1188,12 +1327,72 @@ static int probe(int tgt, Shot* s)
    return 1;
 }
 
+/* Returns 0 if it could not be sent. */
+static int shootSelf(const char* why)
+{
+   char cmd[64];
+   int len = selfShot.v == serverV ? 0 : snprintf(cmd, sizeof cmd, "v %s\n", selfShot.vText);
+   snprintf(cmd + len, sizeof cmd - len, "%s\n", selfShot.angleText);
+   if(!canSend(strlen(cmd))) return 0;
+   sendStr(cmd);
+   serverV = selfShot.v;
+   pending.used = 0;
+   selfSent = now();
+   say("%s, shooting ourselves", why);
+   return 1;
+}
+
+/* Starting afresh gives more energy than waiting for it. But our debris takes
+ * missile slots, so we wait if it would delete a shot which is still under way. */
+static void refill(void)
+{
+   if(selfSent && now() - selfSent < 1.0) return;
+   if(pending.used || energyVague || energy < 0 || !(havePlanets || mapGood) || !playing()) return;
+   if(energyNow() >= REFILL_BELOW || startEnergy < REFILL_BELOW + 5) return;
+   int foes = 0;
+   for(int i = 0; i < MAX_PLAYERS; ++i) foes += world.known[i] && i != world.self;
+   if(!foes) return;
+   for(int i = 0; i < 64; ++i)
+      if(inflight[i].used == 1 && now() < inflight[i].launched + inflight[i].flight + 0.1
+         && inflight[i].begun + 1 + DEBRIS >= slots) return;
+   canSend(0);                 /* update the allowance */
+   if(budget < REFILL_BUDGET) return;
+   if(selfShot.gen != worldGen) aimAtSelf();
+   if(selfShot.ok && energyNow() >= selfShot.v) shootSelf("low on energy");
+}
+
 static void act(void)
 {
    if(!synced || !world.known[world.self]) return;
    if(now() - lastSend > 60 && canSend(2)) sendStr("u\n"); /* idle clients get kicked */
    findLostShots();
    report();
+
+   /* Are we about to be hit? Then we do it ourselves, just in time. */
+   double hit = 0, spare = 0;
+   int doomed = 0;
+#ifndef NO_DODGE
+   if(selfSent && now() - selfSent < 1.0) return;
+   int foes = 0;
+   for(int i = 0; i < MAX_PLAYERS; ++i) foes += world.known[i] && i != world.self;
+   if(foes <= SELF_MAX_FOES && (havePlanets || mapGood) && energy >= 0 && (hit = nextHit()))
+   {
+      if(selfShot.gen != worldGen) aimAtSelf();
+      spare = hit - now() - selfShot.time - SELF_MARGIN;
+      /* (if it is too late for that, carry on as usual) */
+      doomed = selfShot.ok && spare > -SELF_MARGIN / 2;
+      if(doomed && spare <= 0 && energyNow() >= selfShot.v)
+      {
+         shootSelf("about to be hit");
+         return;
+      }
+   }
+#endif
+   if(!doomed)
+   {
+      refill();
+      if(selfSent && now() - selfSent < 1.0) return;
+   }
    if(pending.used) return;               /* the server holds one shot at a time */
    if(energyVague) askEnergy();           /* the answer arrives while we aim */
    if(freshRound() && now() - worldTime < 0.02) return; /* let bursts settle */
@@ -1257,6 +1456,8 @@ static void act(void)
    if(!target[best].sure && (ranging || now() < rangingPause)) return;
 
    Shot* s = &target[best].sol;
+   /* keep enough to shoot ourselves in time */
+   if(doomed && energy >= 0 && energyNow() - s->v + ENERGY_RATE * fmax(0, spare) < selfShot.v) return;
    if(energy < 0 || energyNow() < s->v)
    {
       /* Not enough energy, or unknown: wait, but keep checking. */
