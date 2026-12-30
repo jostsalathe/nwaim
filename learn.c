@@ -14,8 +14,13 @@
  *
  * Old observations fade, so that we follow when players change their ways.
  *
- * Finally, not all kills are worth the same: the leader of the round counts
- * twice, and a victim's energy is shared with its killer.
+ * Not all kills are worth the same: the leader of the round counts twice, and a
+ * victim's energy is shared with its killer.
+ *
+ * Finally, energy is scarce. Most of it comes from being killed (we start again
+ * with 20), so a shot must be compared with others that the same energy would
+ * pay for. If a shot is slow, it is likely to be deleted or too late, and it is
+ * better to save the energy until a target appears at a better place.
  */
 #include <math.h>
 #include <string.h>
@@ -36,6 +41,9 @@
 #define LEADER_BONUS 1.0       /* additional kills for killing the leader */
 #define ENOUGH       60.0      /* more energy than this is of little use to us */
 #define ENERGY_WORTH 0.03      /* kills per unit of energy */
+#define ENERGY_COST  0.025     /* the same, when we decide about spending it */
+#define TIME_COST    0.12      /* kills per second */
+#define LONGEST_FLIGHT 16.0    /* s */
 
 /* start of the age classes, in s */
 static const double ageFrom[AGES + 1] = {0, 1, 2, 3, 4, 6, 9, 14, 1e9};
@@ -57,6 +65,7 @@ static double fate[3][2] = {{0.1, 4.9}, {0.7, 4.3}, {4.7, 0.3}}; /* lost, arrive
 
 static double chance[LEARN_PLAYERS][STEPS]; /* of a hit, by time from now */
 static double worth[LEARN_PLAYERS];  /* relative to the best target: <= 1 */
+static double energyCost;            /* kills per unit of energy, given how much we have */
 
 /* ======================================================= observations ==== */
 
@@ -196,6 +205,9 @@ void learnPlan(const int* goal, int ng, int self, double have, double t)
 {
    double rate[AGES], first[STEPS], next[STEPS], arrive[STEPS], top = 0;
 
+   /* the more we have, the less we miss it */
+   energyCost = ENERGY_COST * fmin(1, 30 / (10 + have));
+
    /* Do our missiles stay in the game? It matters how often we die. */
    rates(self, t, rate);
    survival(rate, player[self].alive ? fmax(0, t - player[self].since) : 0, first);
@@ -228,20 +240,21 @@ static double at(const double* table, double time)
    return k >= STEPS - 1 ? table[STEPS - 1] : table[k] + (table[k + 1] - table[k]) * (x - k);
 }
 
-double learnScore(int pid, double wait, double price, double flight)
+double learnScore(int pid, double wait, double v, double flight)
 {
-   return (wait + price + flight) / (at(chance[pid], wait + flight) * worth[pid]);
+   double net = at(chance[pid], wait + flight) * worth[pid] - energyCost * v - TIME_COST * (wait + flight);
+   /* continue with a straight line where the reciprocal is of no use */
+   return net > 0.1 ? 1 / net : 10 + (0.1 - net) * 100;
 }
 
-double learnFlight(int pid, double wait, double price, double limit)
+double learnFlight(int pid, double wait, double v, double limit)
 {
    /* the score grows with the flight time */
-   double lo = 0, hi = fmin(limit - wait - price, 100);
-   if(hi <= 0) return 0;
+   double lo = 0, hi = LONGEST_FLIGHT;
    for(int i = 0; i < 12; ++i)
    {
       double mid = (lo + hi) / 2;
-      if(learnScore(pid, wait, price, mid) < limit) lo = mid;
+      if(learnScore(pid, wait, v, mid) < limit) lo = mid;
       else hi = mid;
    }
    return hi;

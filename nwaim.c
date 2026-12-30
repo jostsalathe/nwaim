@@ -68,7 +68,7 @@ enum
 #define REFINE_DIST    12.0    /* closer than that when zoomed in, or no hit */
 #define WORTHWHILE     0.9     /* keep searching only for shots that much better */
 #define DIRECT_ANGLE   60.0    /* quick hits start in the target's direction */
-#define ENERGY_PRICE   0.1     /* seconds of delay that a unit of energy is worth */
+#define HOLD_TIME      0.1     /* s; when to look again if no shot is worthwhile */
 #define GOOD_MISS      0.3     /* required distance from the target's centre */
 #define ROUNDED_MISS   1.8     /* the same after rounding the angle */
 #define START_ERROR    0.002   /* our position is only known as a float (~6e-5) */
@@ -381,15 +381,15 @@ static int findCands(const double* d, const double* t, int n, int tgt, double v,
          width = step;
       }
       else continue;
-      cand[nc++] = (Cand){{learnScore(tgt, wait, v * ENERGY_PRICE, time / FPS), angle, v, time}, tgt, width};
+      cand[nc++] = (Cand){{learnScore(tgt, wait, v, time / FPS), angle, v, time}, tgt, width};
    }
    return nc;
 }
 
 /*
- * Of all shots at the ng targets in goal[], find the one that hits soonest,
- * given our energy. (Using up energy has a price, too: the next shot needs some.)
- * What we have learned about the targets counts as well, see learnScore().
+ * Of all shots at the ng targets in goal[], find the best one, given our energy
+ * and what we have learned about the targets, see learnScore(). If picky, only
+ * those worth their energy count.
  * Returns 2 = found, 1 = found, but only as accurate as our incomplete map,
  * 0 = nothing, -1 = situation changed.
  *
@@ -397,7 +397,7 @@ static int findCands(const double* d, const double* t, int n, int tgt, double v,
  * there is a solution, only better ones matter, which leaves few and short
  * flights to compute.
  */
-static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
+static int solve(const int* goal, int ng, double have, int picky, int* tgt, Shot* out)
 {
    enum { V_MIN = 4, V_MAX = 50, FINE_ANGLES = 3600, PASSES = 5, MAX_CANDS = 2000 };
    static double d[MAX_PLAYERS][FINE_ANGLES], t[MAX_PLAYERS][FINE_ANGLES];
@@ -421,7 +421,7 @@ static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
       wait[v] = fmax(0, v - have) / ENERGY_RATE;
       est[v] = 1e9;
       for(int g = 0; g < ng; ++g)
-         est[v] = fmin(est[v], learnScore(goal[g], wait[v], v * ENERGY_PRICE, dist[g] / v / FPS));
+         est[v] = fmin(est[v], learnScore(goal[g], wait[v], v, dist[g] / v / FPS));
       int k = nv++;
       for(; k > 0 && est[order[k - 1]] > est[v]; --k) order[k] = order[k - 1];
       order[k] = v;
@@ -432,6 +432,11 @@ static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
       int fine = pass == PASSES - 1;   /* the last resort */
       int n = fine ? FINE_ANGLES : SCAN_ANGLES;
       double horizon = pass < PASSES - 2 ? (est[order[0]] + 0.2) * (1.3 + pass * pass) : 1e9, limit = horizon;
+      if(picky)
+      {
+         limit = fmin(limit, LEARN_HOLD_FIRE);
+         if(fine || est[order[0]] >= limit) break;
+      }
       /* only a good map can turn a guess into something better */
       if(found && (!mapGood || fine)) break;
       if(fine) done = 0;
@@ -442,7 +447,7 @@ static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
          if(fine && v % 2) continue;
          for(int g = 0; g < ng; ++g)
          {
-            double f = fmin(MAX_FRAMES, learnFlight(goal[g], wait[v], v * ENERGY_PRICE, limit) * FPS);
+            double f = fmin(MAX_FRAMES, learnFlight(goal[g], wait[v], v, limit) * FPS);
             /* gravity makes missiles faster, but not by that much on average */
             if(f < dist[g] / (1.5 * v + 5)) continue;
             near[nn++] = g;
@@ -487,7 +492,7 @@ static int solve(const int* goal, int ng, double have, int* tgt, Shot* out)
             if(aimGen != aim0 || posGens != gen0) return -1;
             if(refine(&w, g, s, cand[i].width) && verify(&w, g, s, GOOD_MISS, fine ? 2.5 : 1.0))
             {
-               s->score = learnScore(g, wait[v], v * ENERGY_PRICE, s->time / FPS);
+               s->score = learnScore(g, wait[v], v, s->time / FPS);
                int sure = isSure(g, s);
                if(sure ? found < 2 || s->score < out->score : !found)
                {
@@ -1209,6 +1214,10 @@ static void act(void)
       goal[ng++] = i;
    }
    if(!ng) return;
+   static double holdUntil;    /* no shot is worthwhile for now */
+   static unsigned holdGen;
+   int picky = (havePlanets || mapGood) && energy >= 0;
+   if(picky && now() < holdUntil && holdGen == worldGen) return;
    if(best < 0)
    {
       unsigned gen = worldGen;
@@ -1219,8 +1228,14 @@ static void act(void)
       if(blind && (ranging || start < rangingPause)) return;
       if(blind && (mapFrames() <= 100 || rangingShots % 3 == 0)) r = probe(best = goal[0], &s);
       /* while the map is incomplete, slow shots teach us more */
-      else r = solve(goal, ng, blind || energy < 0 ? 0 : energyNow(), &best, &s);
+      else r = solve(goal, ng, blind || energy < 0 ? 0 : energyNow(), picky, &best, &s);
       if(r < 0) return;
+      if(r == 0 && picky)
+      {
+         holdUntil = now() + HOLD_TIME;
+         holdGen = gen;
+         return;
+      }
       if(r == 0)
       {
          for(int i = 0; i < ng; ++i)

@@ -17,16 +17,20 @@ void learnFate(int deaths, int lost);               /* of our shot, if we died t
 
 /*
  * Prepare to rate shots at the ng targets in goal[], with the energy we have.
- * Then learnScore() is the time a shot takes to hit, plus its price, per kill
- * that can be expected: it is higher if the target or our missile is unlikely
- * to live that long, or if other targets are worth more. wait is the time until
- * we can fire, and price the seconds that the energy used is worth.
+ * Then learnScore() tells how good a shot is, lower is better: it compares the
+ * kills that can be expected with what else we could do with the energy and the
+ * time. Fewer kills are expected if the target or our missile is unlikely to
+ * live that long, or if other targets are worth more. wait is the time until we
+ * can fire, and v the velocity, which is also the energy used.
  */
 void learnPlan(const int* goal, int ng, int self, double have, double t);
-double learnScore(int pid, double wait, double price, double flight);
+double learnScore(int pid, double wait, double v, double flight);
+
+/* Do not fire if the score is higher: save the energy for a better chance. */
+#define LEARN_HOLD_FIRE 12.0
 
 /* The longest flight that scores below limit. */
-double learnFlight(int pid, double wait, double price, double limit);
+double learnFlight(int pid, double wait, double v, double limit);
 
 /* For display: expected lifetime at a new position, without our doing; the
  * worth of a kill; how much of all that is observed instead of assumed (0..1) */
